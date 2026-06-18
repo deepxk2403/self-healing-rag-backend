@@ -1,0 +1,44 @@
+# Core RAG Framework
+llama-index
+llama-index-llms-openai
+llama-index-embeddings-openai
+# OpenAI-compatible chat endpoint (OpenRouter) + local embeddings
+llama-index-llms-openai-like
+llama-index-embeddings-huggingface
+
+# LangChain for CRAG
+langchain
+langchain-openai
+langchain-community
+langgraph
+
+# Reranking
+sentence-transformers
+
+# Vector store (persistent, incremental ingestion)
+qdrant-client
+llama-index-vector-stores-qdrant
+
+# Document parsing (ingestion: PDF / DOCX / TXT / MD)
+pypdf
+python-docx
+
+# Web Search
+tavily-python
+
+# DSPy for optimization
+dspy-ai
+
+# API Server
+fastapi
+uvicorn
+websockets
+python-multipart
+
+# Utilities
+python-dotenv
+pydantic
+aiofiles
+
+# Frontend Build
+httpx
