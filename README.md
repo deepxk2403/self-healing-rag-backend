@@ -1,35 +1,42 @@
 # Self-Healing RAG — Backend
 
-FastAPI server for the Self-Healing RAG system (HyDE, Query Decomposition, CRAG,
-Cross-Encoder Reranking, and Dynamic Learning).
+FastAPI server for a production-style RAG pipeline:
 
-This is a **standalone** project. It runs independently of the frontend and only
-needs Python + an OpenAI API key.
+**hybrid retrieval (dense + BM25 sparse) → cross-encoder reranking →
+citation-enforced generation**, plus **query decomposition**, **dynamic learning**,
+and **RAGAS-style evaluation**.
+
+This is a **standalone** project. It needs Python, an LLM API key (OpenRouter by
+default), and **Qdrant** (run via Docker) for hybrid search.
 
 ## Requirements
 
 - Python 3.10+
-- An OpenAI API key
+- An LLM API key (OpenRouter by default)
+- **Docker Desktop** (to run Qdrant for hybrid search)
 
 ## Setup & Run (Windows / PowerShell)
 
 ```powershell
-# 1. Create and activate a virtual environment
+# 1. Start Qdrant (hybrid vector DB) via Docker
+docker compose up -d
+
+# 2. Create and activate a virtual environment
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
-# 2. Install dependencies
+# 3. Install dependencies
 pip install -r requirements.txt
 
-# 3. Configure environment
+# 4. Configure environment
 copy .env.example .env
-#   then edit .env and set OPENAI_API_KEY
+#   then edit .env and set OPENAI_API_KEY (your OpenRouter key)
 
-# 4. Start the API server
+# 5. Start the API server
 python api_server.py
 ```
 
-Or use the helper script (does all of the above):
+Or use the helper script for steps 2–5:
 
 ```powershell
 .\start_backend.ps1
@@ -38,6 +45,7 @@ Or use the helper script (does all of the above):
 ## Setup & Run (macOS / Linux)
 
 ```bash
+docker compose up -d
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
@@ -45,6 +53,20 @@ cp .env.example .env      # then edit .env
 python api_server.py
 # or: ./start_backend.sh
 ```
+
+> No Docker? Set `QDRANT_URL=` (empty) in `.env` to fall back to embedded on-disk
+> Qdrant. Hybrid search works but is best supported on the server.
+
+## Evaluation
+
+```powershell
+python evaluate.py            # RAGAS-style scores on the default question set
+python evaluate.py my.json    # custom [{"question","reference"}, ...]
+```
+
+Metrics: **faithfulness, answer relevancy, context precision, context recall** —
+computed with the existing LLM as judge + local embeddings (also available via
+`POST /api/evaluate` and the frontend **Evaluation** tab).
 
 ## Endpoints
 
@@ -61,30 +83,37 @@ The server runs on **http://localhost:8000**.
 | POST   | `/api/ingest/files`   | Upload PDF/DOCX/TXT/MD (incremental) |
 | GET    | `/api/sources`        | List ingested sources                |
 | DELETE | `/api/sources/{id}`   | Delete a source and its vectors      |
+| POST   | `/api/evaluate`       | RAGAS-style evaluation scores        |
 | POST   | `/api/upload`         | Back-compat: ingest list of strings  |
 | GET    | `/api/architecture`   | Architecture details                 |
 | WS     | `/ws`                 | Streaming query results              |
 
+## Pipeline
+
+```
+Query
+  -> Query Decomposition (optional)
+  -> Hybrid retrieval  (dense embeddings + BM25 sparse, fused by Qdrant)  -> top-20
+  -> Cross-encoder reranking                                              -> top-5
+  -> Dynamic few-shot learning (optional)
+  -> Citation-enforced generation (every claim cites [n]; output validated)
+  -> Cited answer + source files
+```
+
 ## Document ingestion
 
-The knowledge base is built **dynamically** from user content — there is no
-hardcoded sample data. Ingestion flow:
+The knowledge base is built **dynamically** from user content — no hardcoded data.
 
 ```
 paste text / upload file (PDF, DOCX, TXT, MD)
-   -> parse -> chunk -> hash (dedup) -> embed ONLY new chunks
-   -> insert into Qdrant -> persisted on disk
+   -> parse -> RecursiveCharacterTextSplitter (512/50) -> hash (dedup)
+   -> embed ONLY new chunks (dense + BM25 sparse) -> insert into Qdrant -> persisted
 ```
 
-- **Vectors persist** in **Qdrant** (embedded on-disk under `./qdrant_storage` by
-  default — no Docker needed) and **survive restarts**.
-- Source metadata is tracked in `./storage/sources.json` (used for listing,
-  de-duplication, and deletion).
+- **Hybrid vectors persist** in **Qdrant** (Docker server by default) and survive restarts.
+- Source metadata is tracked in `./storage/sources.json` (listing, dedup, deletion).
 - Uploading the **same content twice is skipped** (content-hash de-duplication).
-- New uploads **only embed the new chunks** — the existing index is never rebuilt.
-
-To use a Qdrant **server** instead of embedded mode, set `QDRANT_URL`
-(e.g. `http://localhost:6333`) in `.env`.
+- New uploads **only embed the new chunks** — the index is never rebuilt.
 
 Interactive API docs: **http://localhost:8000/docs**
 
@@ -93,14 +122,15 @@ Interactive API docs: **http://localhost:8000/docs**
 ```
 self-healing-rag-backend/
 ├── api_server.py            # FastAPI app + routes (entry point)
-├── self_healing_rag.py      # Orchestrates the full pipeline
-├── config.py                # LLM + embedding + Qdrant configuration
-├── ingestion.py             # Parse / chunk / hash / source manifest
-├── hyde.py                  # Hypothetical Document Embeddings
+├── self_healing_rag.py      # Orchestrates the pipeline
+├── config.py                # LLM + embedding + Qdrant (hybrid) configuration
+├── ingestion.py             # Parse / chunk (Recursive) / hash / source manifest
 ├── query_decomposition.py   # Complex query handling
-├── corrective_rag.py        # CRAG validation + fallback
 ├── reranker.py              # Cross-encoder reranking
 ├── dynamic_prompting.py     # Feedback-driven learning
+├── evaluation.py            # RAGAS-style metrics (LLM-as-judge)
+├── evaluate.py              # Offline evaluation CLI
+├── docker-compose.yml       # Qdrant (hybrid vector DB)
 ├── demo.py                  # Programmatic usage example
 ├── requirements.txt
 ├── .env.example

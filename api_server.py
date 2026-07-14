@@ -56,9 +56,7 @@ rag_system: Optional[SelfHealingRAGSystem] = None
 # Pydantic models
 class QueryRequest(BaseModel):
     query: str
-    enable_hyde: bool = True
     enable_decomposition: bool = True
-    enable_crag: bool = True
     enable_reranking: bool = True
     enable_learning: bool = True
 
@@ -78,6 +76,10 @@ class IngestTextRequest(BaseModel):
     name: Optional[str] = None
 
 
+class EvaluateRequest(BaseModel):
+    dataset: Optional[List[Dict[str, str]]] = None
+
+
 # Startup event
 @app.on_event("startup")
 async def startup_event():
@@ -95,7 +97,8 @@ async def startup_event():
         # Initialize system (loads the persistent vector store; no sample data)
         rag_system = SelfHealingRAGSystem(
             openai_api_key=openai_api_key,
-            enable_web_search=False  # Disable by default (requires Tavily key)
+            enable_web_search=True,
+            tavily_api_key=os.getenv("TAVILY_API_KEY")
         )
 
         print(f"✅ RAG System initialized ({rag_system.manifest.count()} source(s) loaded)")
@@ -120,6 +123,7 @@ async def root():
             "ingest_text": "/api/ingest/text",
             "ingest_files": "/api/ingest/files",
             "sources": "/api/sources",
+            "evaluate": "/api/evaluate",
             "upload": "/api/upload",
             "architecture": "/api/architecture",
             "websocket": "/ws"
@@ -140,8 +144,7 @@ async def health_check():
         "source_count": rag_system.manifest.count(),
         "components": {
             "query_decomposer": "ready",
-            "hyde_engine": "ready" if rag_system.hyde_engine else "not_loaded",
-            "crag_system": "ready",
+            "hybrid_retrieval": "ready",
             "reranker": "ready",
             "learning_manager": "ready"
         }
@@ -172,8 +175,6 @@ async def query_rag(request: QueryRequest):
         result = rag_system.process_query(
             query=request.query,
             enable_decomposition=request.enable_decomposition,
-            enable_hyde=request.enable_hyde,
-            enable_crag=request.enable_crag,
             enable_reranking=request.enable_reranking,
             enable_learning=request.enable_learning
         )
@@ -230,13 +231,33 @@ async def get_statistics():
     try:
         stats = rag_system.get_statistics()
         learning_stats = rag_system.learning_manager.get_example_stats()
-        
+
         return {
             "system_stats": stats,
             "learning_stats": learning_stats
         }
-        
+
     except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/evaluate")
+async def evaluate(request: EvaluateRequest):
+    """Run RAGAS-style evaluation (faithfulness, answer relevancy, context precision/recall)."""
+    if rag_system is None:
+        raise HTTPException(status_code=503, detail="RAG system not initialized")
+    if not rag_system.has_documents():
+        raise HTTPException(status_code=400, detail="No documents loaded to evaluate against.")
+
+    from starlette.concurrency import run_in_threadpool
+    from evaluation import RagasStyleEvaluator
+
+    try:
+        evaluator = RagasStyleEvaluator(rag_system)
+        report = await run_in_threadpool(evaluator.evaluate, request.dataset)
+        return report
+    except Exception as e:
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -413,8 +434,6 @@ async def websocket_endpoint(websocket: WebSocket):
                 result = rag_system.process_query(
                     query=query,
                     enable_decomposition=config.get("enable_decomposition", True),
-                    enable_hyde=config.get("enable_hyde", True),
-                    enable_crag=config.get("enable_crag", True),
                     enable_reranking=config.get("enable_reranking", True),
                     enable_learning=config.get("enable_learning", True)
                 )

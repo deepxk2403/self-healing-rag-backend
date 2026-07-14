@@ -79,20 +79,28 @@ def content_hash(text: str) -> str:
 
 
 def build_nodes(source_id: str, source_name: str, text: str):
-    """Split text into chunked nodes tagged with the owning source id."""
+    """
+    Split text into chunked nodes using RecursiveCharacterTextSplitter, which
+    splits at natural boundaries (paragraph -> sentence -> word) to preserve
+    semantic coherence. Each node is tagged with the owning source id so the
+    whole source can be deleted later via ref_doc_id.
+    """
     from llama_index.core import Document
-    from llama_index.core.node_parser import SentenceSplitter
+    from llama_index.core.node_parser import LangchainNodeParser
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
 
     document = Document(
         text=text,
         doc_id=source_id,  # becomes node.ref_doc_id -> enables per-source delete
         metadata={"source_id": source_id, "source_name": source_name},
     )
-    splitter = SentenceSplitter(
-        chunk_size=config.CHUNK_SIZE,
-        chunk_overlap=config.CHUNK_OVERLAP,
+    parser = LangchainNodeParser(
+        RecursiveCharacterTextSplitter(
+            chunk_size=config.CHUNK_SIZE,
+            chunk_overlap=config.CHUNK_OVERLAP,
+        )
     )
-    return splitter.get_nodes_from_documents([document])
+    return parser.get_nodes_from_documents([document])
 
 
 # --------------------------------------------------------------------------

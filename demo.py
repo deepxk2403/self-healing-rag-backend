@@ -82,9 +82,7 @@ def main():
         # Process query
         result = system.process_query(
             query=query,
-            enable_hyde=True,
             enable_decomposition=True,
-            enable_crag=True,
             enable_reranking=True,
             enable_learning=True
         )
@@ -118,9 +116,7 @@ def main():
     print(f"Learned Examples: {stats['learning_examples']}")
     print()
     print("Technique Usage Rates:")
-    print(f"  • HyDE: {stats['hyde_rate']}")
     print(f"  • Query Decomposition: {stats['decomposition_rate']}")
-    print(f"  • CRAG: {stats['crag_rate']}")
     print(f"  • Reranking: {stats['reranking_rate']}")
     print(f"  • Dynamic Learning: {stats['learning_rate']}")
     print()

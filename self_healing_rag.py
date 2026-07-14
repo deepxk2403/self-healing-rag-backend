@@ -11,9 +11,8 @@ from datetime import datetime
 from langchain_core.documents import Document
 
 # Import all components
-from hyde import build_hyde_engine, configure_hyde_llm
+import re
 from query_decomposition import QueryDecomposer
-from corrective_rag import CRAGSystem
 from reranker import Reranker
 from dynamic_prompting import LearningManager, PromptOptimizationTracker
 
@@ -68,32 +67,20 @@ class SelfHealingRAGSystem:
         self.query_decomposer = QueryDecomposer(model="gpt-4o-mini")
         self.reranker = Reranker()
         self.learning_manager = LearningManager(similarity_top_k=2)
-        self.crag_system = CRAGSystem(
-            grader_model="gpt-4o-mini",
-            generator_model="gpt-4o-mini",
-            web_search_enabled=enable_web_search,
-            tavily_api_key=tavily_api_key
-        )
         self.optimization_tracker = PromptOptimizationTracker()
 
-        # Persistent vector store (Qdrant) + source manifest.
+        # Persistent Qdrant vector store in HYBRID mode (dense + BM25 sparse).
         # The index is loaded from the existing store WITHOUT re-embedding;
         # new content is appended incrementally via insert_nodes().
-        print("  🗄️  Connecting to vector store...")
+        print("  🗄️  Connecting to Qdrant (hybrid: dense + BM25 sparse)...")
         self.vector_store = config.get_vector_store()
         self.vector_index = VectorStoreIndex.from_vector_store(self.vector_store)
         self.manifest = SourceManifest()
 
-        # HyDE engine is built once over the live index; nodes inserted later
-        # are visible to retrieval without rebuilding the engine.
-        self.hyde_engine = build_hyde_engine(self.vector_index)
-
         # Statistics
         self.query_stats = {
             "total_queries": 0,
-            "hyde_used": 0,
             "decomposed_queries": 0,
-            "crag_activated": 0,
             "reranked": 0,
             "learning_applied": 0,
             "avg_processing_time": 0.0
@@ -175,269 +162,203 @@ class SelfHealingRAGSystem:
             results.append(self.ingest_text(text, name=f"Document {i + 1}"))
         return results
 
-    def enhanced_retrieve(
-        self,
-        query: str,
-        use_hyde: bool = True,
-        top_k: int = 5
-    ) -> List[Document]:
+    def hybrid_retrieve(self, query: str, top_k: int = None) -> List[Document]:
         """
-        Enhanced retrieval with optional HyDE
-        
+        Hybrid retrieval: dense (semantic) + BM25 sparse (keyword), fused by Qdrant.
+
         Args:
             query: User query
-            use_hyde: Whether to use HyDE transformation
-            top_k: Number of documents to retrieve
-            
+            top_k: Number of fused candidates to return
+
         Returns:
-            List of retrieved documents
+            List of retrieved documents (langchain Document containers)
         """
-        print(f"🔍 Retrieving documents for: '{query[:50]}...'")
-        
-        if use_hyde and self.hyde_engine:
-            print("  🧠 Using HyDE transformation...")
-            response = self.hyde_engine.query(query)
-            nodes = response.source_nodes
-            self.query_stats["hyde_used"] += 1
-        else:
-            print("  📖 Using standard retrieval...")
-            retriever = self.vector_index.as_retriever(similarity_top_k=top_k)
-            nodes = retriever.retrieve(query)
-        
-        # Convert to Document objects
+        top_k = top_k or config.HYBRID_TOP_K
+        print(f"🔍 Hybrid retrieval (dense + BM25) for: '{query[:50]}...'")
+
+        retriever = self.vector_index.as_retriever(
+            vector_store_query_mode="hybrid",
+            similarity_top_k=top_k,
+            sparse_top_k=top_k,
+        )
+        nodes = retriever.retrieve(query)
+
         docs = []
         for node in nodes:
-            doc = Document(
+            docs.append(Document(
                 page_content=node.text if hasattr(node, 'text') else str(node),
-                metadata=node.metadata if hasattr(node, 'metadata') else {}
-            )
-            docs.append(doc)
-        
-        print(f"  ✅ Retrieved {len(docs)} documents")
+                metadata=node.metadata if hasattr(node, 'metadata') else {},
+            ))
+
+        print(f"  ✅ Retrieved {len(docs)} candidates")
         return docs
     
     def process_query(
         self,
         query: str,
         enable_decomposition: bool = True,
-        enable_hyde: bool = True,
-        enable_crag: bool = True,
         enable_reranking: bool = True,
-        enable_learning: bool = True
+        enable_learning: bool = True,
+        **kwargs,
     ) -> Dict[str, Any]:
         """
-        Process query through complete self-healing pipeline
-        
-        Args:
-            query: User question
-            enable_decomposition: Use query decomposition
-            enable_hyde: Use HyDE transformation
-            enable_crag: Use CRAG validation
-            enable_reranking: Use cross-encoder reranking
-            enable_learning: Use dynamic few-shot learning
-            
-        Returns:
-            Dict with answer and metadata
+        Pipeline: decomposition -> hybrid retrieval -> cross-encoder rerank ->
+        citation-enforced generation -> dynamic learning.
         """
         start_time = datetime.now()
-        
-        print(f"\n{'='*70}")
-        print(f"🔄 SELF-HEALING RAG PIPELINE")
-        print(f"{'='*70}")
+        print("=" * 70)
+        print("RAG PIPELINE (hybrid retrieval + rerank + citations)")
         print(f"Query: {query}")
-        print(f"{'='*70}\n")
-        
+        print("=" * 70)
+
         self.query_stats["total_queries"] += 1
-        techniques_used = []
-        
-        # Step 1: Query Enhancement (Decomposition)
+        techniques_used = ["Hybrid Search (Dense + BM25)"]
+
+        # Step 1: Query enhancement (decomposition)
         sub_queries = [query]
-        all_documents = []
-        
+        candidates = []
+
         if enable_decomposition and self.query_decomposer.is_complex_query(query):
-            print("📊 STEP 1: Query Decomposition")
-            print("-" * 70)
+            print("STEP 1: Query Decomposition")
             try:
                 sub_queries = self.query_decomposer.decompose(query)
                 if len(sub_queries) > 1:
-                    print(f"  ✓ Decomposed into {len(sub_queries)} sub-queries:")
-                    for i, sq in enumerate(sub_queries, 1):
-                        print(f"    {i}. {sq}")
-                    
-                    # Retrieve for each sub-query
+                    print(f"  decomposed into {len(sub_queries)} sub-queries")
                     for sq in sub_queries:
-                        docs = self.enhanced_retrieve(sq, use_hyde=enable_hyde, top_k=3)
-                        all_documents.extend(docs)
-                    
+                        candidates.extend(self.hybrid_retrieve(sq))
                     self.query_stats["decomposed_queries"] += 1
                     techniques_used.append("Query Decomposition")
                 else:
-                    all_documents = self.enhanced_retrieve(query, use_hyde=enable_hyde)
+                    sub_queries = [query]
+                    candidates = self.hybrid_retrieve(query)
             except Exception as e:
-                print(f"  ⚠ Decomposition error: {e}")
-                all_documents = self.enhanced_retrieve(query, use_hyde=enable_hyde)
+                print(f"  decomposition error: {e}")
+                sub_queries = [query]
+                candidates = self.hybrid_retrieve(query)
         else:
-            print("📊 STEP 1: Standard Retrieval")
-            print("-" * 70)
-            all_documents = self.enhanced_retrieve(query, use_hyde=enable_hyde)
-        
-        if enable_hyde:
-            techniques_used.append("HyDE")
-        
-        print(f"\n  📄 Total documents retrieved: {len(all_documents)}\n")
-        
-        # Step 2: Document Validation (CRAG)
-        filtered_docs = all_documents
-        if enable_crag and all_documents:
-            print("🔍 STEP 2: CRAG Document Validation")
-            print("-" * 70)
+            print("STEP 1: Hybrid Retrieval")
+            candidates = self.hybrid_retrieve(query)
+
+        # De-duplicate candidates by content
+        seen = set()
+        unique = []
+        for doc in candidates:
+            if doc.page_content not in seen:
+                seen.add(doc.page_content)
+                unique.append(doc)
+        candidates = unique
+        print(f"  candidate documents: {len(candidates)}")
+
+        # Step 2: Cross-encoder reranking (top-k)
+        final_docs = candidates[: config.RERANK_TOP_K]
+        if enable_reranking and len(candidates) > 1:
+            print("STEP 2: Cross-Encoder Reranking")
             try:
-                result = self.crag_system.run(query, all_documents)
-                filtered_docs = result.get("documents", all_documents)
-                
-                removed = len(all_documents) - len(filtered_docs)
-                if removed > 0:
-                    print(f"  🚨 Filtered out {removed} irrelevant document(s)")
-                    self.query_stats["crag_activated"] += 1
-                    techniques_used.append("CRAG")
-                else:
-                    print(f"  ✓ All documents passed relevance check")
-            except Exception as e:
-                print(f"  ⚠ CRAG error: {e}")
-                filtered_docs = all_documents
-        
-        print(f"\n  📄 Documents after CRAG: {len(filtered_docs)}\n")
-        
-        # Step 3: Precision Reranking
-        final_docs = filtered_docs
-        if enable_reranking and len(filtered_docs) > 1:
-            print("🎯 STEP 3: Cross-Encoder Reranking")
-            print("-" * 70)
-            try:
-                doc_texts = [doc.page_content for doc in filtered_docs]
-                reranked_texts = self.reranker.rerank(query, doc_texts, top_k=min(5, len(doc_texts)))
-                
-                # Map back to Document objects
-                final_docs = []
-                for text in reranked_texts:
-                    for doc in filtered_docs:
-                        if doc.page_content == text:
-                            final_docs.append(doc)
-                            break
-                
-                print(f"  ✓ Reranked to top {len(final_docs)} documents")
+                doc_texts = [d.page_content for d in candidates]
+                reranked = self.reranker.rerank(
+                    query, doc_texts, top_k=min(config.RERANK_TOP_K, len(doc_texts))
+                )
+                by_text = {d.page_content: d for d in candidates}
+                final_docs = [by_text[t] for t in reranked if t in by_text]
+                print(f"  reranked to top {len(final_docs)}")
                 self.query_stats["reranked"] += 1
                 techniques_used.append("Cross-Encoder Reranking")
             except Exception as e:
-                print(f"  ⚠ Reranking error: {e}")
-                final_docs = filtered_docs[:5]
-        
-        print(f"\n  📄 Final documents: {len(final_docs)}\n")
-        
-        # Step 4: Dynamic Few-Shot Learning
+                print(f"  reranking error: {e}")
+                final_docs = candidates[: config.RERANK_TOP_K]
+
+        # Step 3: Dynamic few-shot learning
         few_shot_context = ""
         if enable_learning:
-            print("🧠 STEP 4: Dynamic Few-Shot Learning")
-            print("-" * 70)
             try:
                 few_shot_context = self.learning_manager.get_dynamic_prompt(query)
                 if few_shot_context:
                     self.query_stats["learning_applied"] += 1
                     techniques_used.append("Dynamic Learning")
-                    print("  ✓ Applied learned examples")
-                else:
-                    print("  ℹ No relevant past examples found")
             except Exception as e:
-                print(f"  ⚠ Learning error: {e}")
-        
-        print()
-        
-        # Step 5: Answer Generation
-        print("✍️ STEP 5: Answer Generation")
-        print("-" * 70)
-        answer = self.generate_answer(query, final_docs, few_shot_context)
-        print("  ✓ Answer generated\n")
-        
-        # Calculate processing time
-        end_time = datetime.now()
-        processing_time = (end_time - start_time).total_seconds()
-        
-        # Update stats
+                print(f"  learning error: {e}")
+
+        # Step 4: Citation-enforced generation
+        print("STEP 4: Citation-Enforced Generation")
+        gen = self.generate_answer(query, final_docs, few_shot_context)
+        techniques_used.append("Citation-Enforced Generation")
+        if gen["uncited"]:
+            print("  warning: answer contains claims without citations")
+
+        processing_time = (datetime.now() - start_time).total_seconds()
         n = self.query_stats["total_queries"]
         self.query_stats["avg_processing_time"] = (
             (self.query_stats["avg_processing_time"] * (n - 1) + processing_time) / n
         )
-        
+
         result = {
             "query": query,
             "sub_queries": sub_queries,
-            "answer": answer,
-            "documents_retrieved": len(all_documents),
-            "documents_after_crag": len(filtered_docs),
+            "answer": gen["answer"],
+            "citations": gen["citations"],
+            "sources": gen["sources"],
+            "uncited_warning": gen["uncited"],
+            "documents_retrieved": len(candidates),
             "final_documents": len(final_docs),
-            "document_contents": [doc.page_content[:200] + "..." for doc in final_docs[:3]],
+            "document_contents": [d.page_content[:200] + "..." for d in final_docs[:5]],
             "processing_time": round(processing_time, 2),
             "techniques_used": techniques_used,
-            "timestamp": datetime.now().isoformat()
+            "timestamp": datetime.now().isoformat(),
         }
-        
-        print(f"{'='*70}")
-        print(f"✅ Pipeline completed in {processing_time:.2f}s")
-        print(f"📊 Techniques: {', '.join(techniques_used)}")
-        print(f"{'='*70}\n")
-        
+        print(f"Pipeline completed in {processing_time:.2f}s")
         return result
-    
+
     def generate_answer(
         self,
         query: str,
         documents: List[Document],
-        few_shot_context: str = ""
-    ) -> str:
+        few_shot_context: str = "",
+    ) -> Dict[str, Any]:
         """
-        Generate answer from documents
-        
-        Args:
-            query: User query
-            documents: Retrieved and validated documents
-            few_shot_context: Optional few-shot examples
-            
-        Returns:
-            Generated answer
+        Generate a citation-enforced answer. Context documents are numbered and
+        the model must cite sources as [n] for every factual claim; the output is
+        validated for the presence of citations.
         """
         if not documents:
-            return "I apologize, but I couldn't find relevant information to answer your question."
-        
-        # Combine document content
-        context = "\n\n".join([
-            f"[Document {i+1}]\n{doc.page_content}"
-            for i, doc in enumerate(documents[:3])
-        ])
-        
-        # Build prompt
-        prompt_parts = []
-        
+            return {
+                "answer": "I couldn't find relevant information in the knowledge base to answer that.",
+                "citations": [],
+                "sources": [],
+                "uncited": False,
+            }
+
+        sources = []
+        blocks = []
+        for i, doc in enumerate(documents, 1):
+            name = doc.metadata.get("source_name", f"doc-{i}")
+            sources.append({"n": i, "source": name})
+            blocks.append(f"[{i}] (source: {name})\n{doc.page_content}")
+        context = "\n\n".join(blocks)
+
+        rules = (
+            "You are a precise assistant. Answer the question using ONLY the context below. "
+            "For every factual claim, cite the supporting source using its bracket number, "
+            "e.g. [1] or [2]. Every sentence that states a fact must include at least one "
+            "citation. If the context does not contain the answer, say so plainly. Do not "
+            "use outside knowledge."
+        )
+
+        parts = []
         if few_shot_context:
-            prompt_parts.append(few_shot_context)
-            prompt_parts.append("\n---\n")
-        
-        prompt_parts.extend([
-            "You are a technical assistant answering questions about RAG systems and AI.",
-            "Provide accurate, concise answers based on the context below.\n",
-            "Context:",
-            context,
-            f"\nQuestion: {query}",
-            "\nProvide a clear, technical answer:"
-        ])
-        
-        prompt = "\n".join(prompt_parts)
-        
+            parts.append(few_shot_context)
+            parts.append("\n---\n")
+        parts.extend([rules, "\nContext:", context, f"\nQuestion: {query}", "\nCited answer:"])
+        prompt = "\n".join(parts)
+
         try:
-            response = self.llm.complete(prompt)
-            return response.text.strip()
+            answer = self.llm.complete(prompt).text.strip()
         except Exception as e:
-            return f"Error generating answer: {e}"
-    
+            return {"answer": f"Error generating answer: {e}", "citations": [], "sources": sources, "uncited": True}
+
+        cited_nums = sorted({int(m) for m in re.findall(r"\[(\d+)\]", answer)})
+        citations = [s for s in sources if s["n"] in cited_nums]
+        return {"answer": answer, "citations": citations, "sources": sources, "uncited": len(cited_nums) == 0}
+
     def add_feedback(self, query: str, answer: str, is_positive: bool):
         """
         Add user feedback to learning system
@@ -459,14 +380,10 @@ class SelfHealingRAGSystem:
         """Get system performance statistics"""
         stats = self.query_stats.copy()
         stats["learning_examples"] = len(self.learning_manager.good_examples)
-        
-        # Calculate rates
+
         total = max(1, stats["total_queries"])
-        stats["hyde_rate"] = f"{(stats['hyde_used'] / total * 100):.1f}%"
         stats["decomposition_rate"] = f"{(stats['decomposed_queries'] / total * 100):.1f}%"
-        stats["crag_rate"] = f"{(stats['crag_activated'] / total * 100):.1f}%"
         stats["reranking_rate"] = f"{(stats['reranked'] / total * 100):.1f}%"
         stats["learning_rate"] = f"{(stats['learning_applied'] / total * 100):.1f}%"
         stats["avg_processing_time"] = f"{stats['avg_processing_time']:.2f}s"
-        
         return stats

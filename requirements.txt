@@ -6,28 +6,22 @@ llama-index-embeddings-openai
 llama-index-llms-openai-like
 llama-index-embeddings-huggingface
 
-# LangChain for CRAG
+# LangChain (query decomposition + text splitting)
 langchain
 langchain-openai
-langchain-community
-langgraph
+langchain-text-splitters
 
 # Reranking
 sentence-transformers
 
-# Vector store (persistent, incremental ingestion)
+# Vector store (persistent, hybrid: dense + BM25 sparse)
 qdrant-client
 llama-index-vector-stores-qdrant
+fastembed
 
 # Document parsing (ingestion: PDF / DOCX / TXT / MD)
 pypdf
 python-docx
-
-# Web Search
-tavily-python
-
-# DSPy for optimization
-dspy-ai
 
 # API Server
 fastapi

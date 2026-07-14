@@ -30,16 +30,24 @@ EMBED_DIM = int(os.getenv("EMBED_DIM", "384"))  # BAAI/bge-small-en-v1.5 -> 384
 # Reported context window for the configured model (used by llama-index)
 LLM_CONTEXT_WINDOW = int(os.getenv("LLM_CONTEXT_WINDOW", "128000"))
 
-# Qdrant vector store. Leave QDRANT_URL empty to use embedded on-disk mode
-# (no Docker needed); set it (e.g. http://localhost:6333) to use a server.
-QDRANT_URL = os.getenv("QDRANT_URL", "")
+# Qdrant vector store (HYBRID: dense + BM25 sparse). Hybrid needs the Qdrant
+# server, so QDRANT_URL defaults to a local Docker server. Set it empty only to
+# fall back to embedded on-disk mode (hybrid support there is best-effort).
+QDRANT_URL = os.getenv("QDRANT_URL", "http://localhost:6333")
 QDRANT_API_KEY = os.getenv("QDRANT_API_KEY", "")
 QDRANT_PATH = os.getenv("QDRANT_PATH", "./qdrant_storage")
 QDRANT_COLLECTION = os.getenv("QDRANT_COLLECTION", "self_healing_rag")
 
-# Chunking parameters (used during ingestion)
-CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "800"))
-CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "120"))
+# BM25 sparse model (FastEmbed) used for the keyword half of hybrid search.
+SPARSE_MODEL = os.getenv("SPARSE_MODEL", "Qdrant/bm25")
+
+# Retrieval sizing: hybrid fetches HYBRID_TOP_K candidates, rerank keeps RERANK_TOP_K.
+HYBRID_TOP_K = int(os.getenv("HYBRID_TOP_K", "20"))
+RERANK_TOP_K = int(os.getenv("RERANK_TOP_K", "5"))
+
+# Chunking parameters (RecursiveCharacterTextSplitter; used during ingestion)
+CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "512"))
+CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "50"))
 
 
 def get_llama_llm(temperature: float = 0.3):
@@ -76,7 +84,7 @@ def get_embed_model():
 
 
 def get_qdrant_client():
-    """Qdrant client: embedded on-disk by default, or a server if QDRANT_URL is set."""
+    """Sync Qdrant client: a server if QDRANT_URL is set, else embedded on-disk."""
     from qdrant_client import QdrantClient
 
     if QDRANT_URL:
@@ -84,22 +92,31 @@ def get_qdrant_client():
     return QdrantClient(path=QDRANT_PATH)
 
 
+def get_qdrant_aclient():
+    """Async Qdrant client (server only) — required for hybrid queries."""
+    if not QDRANT_URL:
+        return None
+    from qdrant_client import AsyncQdrantClient
+
+    return AsyncQdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY or None)
+
+
 def get_vector_store(client=None):
     """
-    Persistent Qdrant-backed vector store for llama-index.
+    Persistent Qdrant-backed vector store in HYBRID mode for llama-index.
 
-    The collection is created on first use (sized to EMBED_DIM, cosine distance)
-    so existing vectors survive restarts and new content is appended incrementally.
+    Dense vectors come from the local embedding model; sparse BM25 vectors are
+    produced by FastEmbed. QdrantVectorStore manages the (named-vector) collection
+    schema, so existing vectors survive restarts and new content is appended
+    incrementally via insert_nodes().
     """
-    from qdrant_client.models import Distance, VectorParams
     from llama_index.vector_stores.qdrant import QdrantVectorStore
 
-    client = client or get_qdrant_client()
-
-    if not client.collection_exists(QDRANT_COLLECTION):
-        client.create_collection(
-            collection_name=QDRANT_COLLECTION,
-            vectors_config=VectorParams(size=EMBED_DIM, distance=Distance.COSINE),
-        )
-
-    return QdrantVectorStore(client=client, collection_name=QDRANT_COLLECTION)
+    return QdrantVectorStore(
+        collection_name=QDRANT_COLLECTION,
+        client=client or get_qdrant_client(),
+        aclient=get_qdrant_aclient(),
+        enable_hybrid=True,
+        fastembed_sparse_model=SPARSE_MODEL,
+        batch_size=20,
+    )
