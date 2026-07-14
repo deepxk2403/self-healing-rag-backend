@@ -8,6 +8,7 @@ llama-index-embeddings-huggingface
 
 # LangChain (query decomposition + text splitting)
 langchain
+langchain-core
 langchain-openai
 langchain-text-splitters
 
