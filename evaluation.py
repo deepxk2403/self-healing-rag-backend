@@ -28,12 +28,16 @@ import config
 # Default evaluation set (replace with questions whose answers your KB contains).
 DEFAULT_DATASET = [
   {
-    "question": "What is an article?",
-    "reference": "An article is a piece of writing intended to convey information, present an opinion, or discuss a subject in detail, appearing in newspapers, magazines, blogs, websites, or academic journals."
+    "question": "What is Retrieval-Augmented Generation?",
+    "reference": "RAG combines a language model with an external knowledge source: it first retrieves relevant documents from a knowledge base, then uses them to generate an answer grounded in real sources instead of relying only on the model's training."
   },
   {
-    "question": "What are the main steps of writing an article?",
-    "reference": "Select a compelling topic, research it, craft an attention-grabbing introduction, expand the ideas in the body with clear language, and finish with a conclusion that summarizes and leaves a lasting impression."
+    "question": "Why is hybrid search better than pure semantic search?",
+    "reference": "Hybrid search combines semantic (embedding) search, which matches meaning and paraphrase, with keyword (BM25) search, which matches exact terms like names or codes. Because the two fail in different situations, fusing them retrieves better results than either alone."
+  },
+  {
+    "question": "What is the difference between a bi-encoder and a cross-encoder?",
+    "reference": "A bi-encoder encodes the query and document separately and compares their vectors, which is fast but less precise. A cross-encoder processes the query and document together with full attention to produce a direct relevance score, which is more accurate but slower, so it is used to rerank a small shortlist."
   }
 ]
 
